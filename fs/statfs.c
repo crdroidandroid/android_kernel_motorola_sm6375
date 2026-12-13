@@ -9,6 +9,9 @@
 #include <linux/security.h>
 #include <linux/uaccess.h>
 #include <linux/compat.h>
+#ifdef CONFIG_KSU_SUSFS_SUS_KSTAT
+#include <linux/susfs.h>
+#endif
 #ifdef CONFIG_KSU_SUSFS
 #include <linux/susfs_def.h>
 #include "mount.h"
@@ -94,8 +97,19 @@ extern struct vfsmount *susfs_get_non_sus_vfsmnt_from_vfsmnt(struct vfsmount *vf
 #endif //#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
 
 #ifdef CONFIG_KSU_SUSFS_SUS_KSTAT
-static int susfs_statfs_by_dentry(struct dentry *dentry, struct kstatfs *buf, bool *is_fuse)
+int susfs_get_mount_statfs(struct vfsmount *mnt, struct kstatfs *buf)
 {
+	int error = statfs_by_dentry(mnt->mnt_root, buf);
+
+	if (!error)
+		buf->f_flags = calculate_f_flags(mnt);
+	return error;
+}
+
+static int susfs_statfs_by_dentry(const struct path *path, struct kstatfs *buf,
+				 bool *is_fuse)
+{
+	struct dentry *dentry = path->dentry;
 	int retval;
 
 	if (!dentry->d_sb->s_op->statfs)
@@ -105,12 +119,14 @@ static int susfs_statfs_by_dentry(struct dentry *dentry, struct kstatfs *buf, bo
 	retval = security_sb_statfs(dentry);
 	if (retval)
 		return retval;
-	if (susfs_sus_kstat_spoof_vfs_statfs(d_backing_inode(dentry), buf, is_fuse))
-		goto bypass_orig_flow;
+	if (!susfs_sus_kstat_spoof_vfs_statfs(d_backing_inode(dentry), buf, is_fuse))
+		return 0;
 	retval = dentry->d_sb->s_op->statfs(dentry, buf);
-bypass_orig_flow:
-	if (retval == 0 && buf->f_frsize == 0)
-		buf->f_frsize = buf->f_bsize;
+	if (!retval) {
+		buf->f_flags = calculate_f_flags(path->mnt);
+		if (!buf->f_frsize)
+			buf->f_frsize = buf->f_bsize;
+	}
 	return retval;
 }
 
@@ -123,11 +139,8 @@ int vfs_statfs(const struct path *path, struct kstatfs *buf)
 	if (susfs_is_current_app_uid()) {
 		struct inode *inode = d_backing_inode(path->dentry);
 		bool is_fuse = false;
-		if (susfs_is_inode_sus_kstat(inode, &is_fuse)) {
-			// - here we do not call calculate_f_flags() as buf->f_flags will be spoofed
-			//   by susfs_statfs_by_dentry().
-			return susfs_statfs_by_dentry(path->dentry, buf, &is_fuse);
-		}
+		if (susfs_is_inode_sus_kstat(inode, &is_fuse))
+			return susfs_statfs_by_dentry(path, buf, &is_fuse);
 	}
 #endif // #ifdef CONFIG_KSU_SUSFS_SUS_KSTAT
 
